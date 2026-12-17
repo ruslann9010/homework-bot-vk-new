@@ -1,14 +1,17 @@
 """Бот-ассистент для проверки статуса домашней работы через API Практикума."""
-from dotenv import load_dotenv
-import time
-from http import HTTPStatus
-import random
 
 import logging
-import requests
 import os
+import random
+import time
+from http import HTTPStatus
+from typing import Any
 
-import vk_api
+import requests
+import vk_api  # type: ignore
+from dotenv import load_dotenv
+
+from exeptions import APIRequestError, TokensError
 
 
 load_dotenv()
@@ -30,46 +33,54 @@ HOMEWORK_VERDICTS = {
 }
 
 
-def check_tokens():
+def check_tokens() -> list[str]:
     """Проверяет наличие обязательных переменных окружения."""
-    message = "Отсутствуют обязательные переменные окружения:"
-    for value in [PRACTICUM_TOKEN, VK_TOKEN, VK_USER_ID]:
-        if not value:
-            logger.critical(message)
-            raise ValueError(message)
+    tokens = (
+        ('PRACTICUM_TOKEN', PRACTICUM_TOKEN),
+        ('VK_TOKEN', VK_TOKEN),
+        ('VK_USER_ID', VK_USER_ID),
+    )
+    value_tokens = [name for name, value in tokens if not value]
+    if value_tokens:
+        logger.critical(
+            'Отсутствуют обязательные переменные окружения: '
+            f'{", ".join(value_tokens)}'
+        )
+    return value_tokens
 
 
-def send_message(vk, message):
+def send_message(vk: Any, message: str) -> bool:
     """Отправляет сообщение пользователю в VK."""
     try:
         vk.messages.send(
             user_id=VK_USER_ID,
             message=message,
             random_id=random.randint(0, 100000))
+    except Exception as error:
+        logger.error(f'Ошибка отправки: {error}')
+        return False
+    else:
         logger.debug(f'Сообщение {message} отправлено!')
         return True
-    except Exception as ex:
-        logger.error(f'Ошибка отправки: {ex}')
-        return False
 
 
-def get_api_answer(timestamp):
+def get_api_answer(timestamp: int) -> dict[str, Any]:
     """Делает запрос к эндпоинту API и возвращает ответ."""
     params = {'from_date': timestamp}
     try:
         response = requests.get(ENDPOINT, headers=HEADERS, params=params)
     except requests.RequestException as error:
-        raise ConnectionError(
+        raise APIRequestError(
             f'Сбой при запросе к эндпоинту {ENDPOINT}: {error}')
     if response.status_code != HTTPStatus.OK:
-        raise RuntimeError(
+        raise APIRequestError(
             f'Эндпоинт {ENDPOINT} недоступен.'
             f'Код ответа: {response.status_code}'
         )
     return response.json()
 
 
-def check_response(response):
+def check_response(response: dict[str, Any]) -> list[dict[str, Any]]:
     """Проверяет ответ API на соответствие ожидаемой структуре."""
     if not isinstance(response, dict):
         raise TypeError('Значение homeworc не является списком')
@@ -81,7 +92,7 @@ def check_response(response):
     return homeworc
 
 
-def parse_status(homework):
+def parse_status(homework: dict[str, Any]) -> str:
     """Извлекает статус домашней работы и формирует сообщение для отправки."""
     if 'homework_name' not in homework:
         raise KeyError('В ответе API отсутствует ключ "homework_name".')
@@ -97,26 +108,36 @@ def parse_status(homework):
 
 def main():
     """Запускает основной цикл проверки статусов и отправки уведомлений."""
-    check_tokens()
+    value_tokens = check_tokens()
+    if value_tokens:
+        raise TokensError(
+            'Отсутствуют обязательные переменные окружения: '
+            f'{", ".join(value_tokens)}'
+        )
+
     vk_session = vk_api.VkApi(token=VK_TOKEN)
     vk = vk_session.get_api()
     timestamp = int(time.time())
 
+    last_message = ''
     while True:
         try:
             response = get_api_answer(timestamp)
             homeworks = check_response(response)
             if homeworks:
                 message = parse_status(homeworks[0])
-                if send_message(vk, message):
-                    timestamp = response.get('current_date', timestamp)
             else:
-                logger.debug('В ответе нет новых статусов.')
-        except EnvironmentError as er:
-            logger.critical(f"Ошибка: {er}")
+                message = 'В ответе нет новых статусов.'
+                logger.debug(message)
         except Exception as error:
             message = f'Сбой в работе программы: {error}'
             logger.error(message)
+            if message != last_message and send_message(vk, message):
+                last_message = message
+        else:
+            if message != last_message and send_message(vk, message):
+                last_message = message
+                timestamp = response.get('current_date', timestamp)
         finally:
             time.sleep(RETRY_PERIOD)
 
